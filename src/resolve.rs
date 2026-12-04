@@ -103,9 +103,20 @@ fn origin(url: &Url) -> String {
     format!("{}/", url.origin().ascii_serialization())
 }
 
+fn is_redirect_gate(markup: &str) -> bool {
+    (markup.contains("frameBridge") && markup.contains("handoff"))
+        || markup.contains("episode-redirect-gate-root")
+        || markup.contains("cf-turnstile")
+}
+
 fn extract(host: &Host, network: &Network, ua: &str) -> Result<Option<Stream>> {
     let url = Url::parse(&host.url)?;
     let (mut body, mut location) = network.page(&url, Some(network.root().as_str()))?;
+    if is_redirect_gate(&body) {
+        anyhow::bail!(
+            "stream redirect requires Cloudflare Turnstile verification in browser (CAPTCHA bypass is not supported)"
+        );
+    }
     if host.name.eq_ignore_ascii_case("voe") {
         for _ in 0..4 {
             let Some(next) = bounce_url(&body) else { break };
@@ -184,6 +195,7 @@ pub fn resolve(
 ) -> Result<(Stream, Host)> {
     let ordered = choose_hosts(hosts, language_priority, host_priority, language);
     let mut errors = Vec::new();
+    let mut turnstile_blocked = false;
     for host in ordered {
         if !quiet {
             eprintln!("Trying {} ({})...", host.name, host.language);
@@ -205,8 +217,20 @@ pub fn resolve(
                 ));
             }
             Ok(None) => errors.push(format!("{}: no supported media found", host.name)),
-            Err(e) => errors.push(format!("{}: {e}", host.name)),
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("Cloudflare Turnstile") {
+                    turnstile_blocked = true;
+                    break;
+                }
+                errors.push(format!("{}: {msg}", host.name));
+            }
         }
+    }
+    if turnstile_blocked {
+        anyhow::bail!(
+            "AniWorld stream redirect (/r) is gated by Cloudflare Turnstile verification (CAPTCHA bypass is not supported)"
+        );
     }
     anyhow::bail!(
         "No working stream: {}",

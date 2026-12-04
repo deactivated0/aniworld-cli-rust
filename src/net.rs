@@ -87,12 +87,13 @@ impl Network {
     }
 
     pub fn get_search(&self, query: &str) -> Result<String> {
-        let endpoint = self.base.join("/ajax/search")?;
+        let mut suggest = self.base.join("/api/search/suggest")?;
+        suggest.query_pairs_mut().append_pair("term", query);
         let response = self
             .client
-            .post(endpoint.as_str())
+            .get(suggest.as_str())
             .header(REFERER, self.base.as_str())
-            .form(&[("keyword", query)])
+            .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .context("Site search request failed")?;
         let code = response.status();
@@ -102,11 +103,35 @@ impl Network {
                 "AniWorld requested a Cloudflare challenge; automated CAPTCHA bypass is not supported"
             );
         }
-        anyhow::ensure!(
-            code.is_success(),
-            "Search failed: HTTP {code} from {endpoint}"
-        );
-        Ok(text)
+        if code.is_success() {
+            return Ok(text);
+        }
+
+        // Legacy AniWorld mirrors used POST /ajax/search; fall back on 404.
+        if code == StatusCode::NOT_FOUND {
+            let endpoint = self.base.join("/ajax/search")?;
+            let response = self
+                .client
+                .post(endpoint.as_str())
+                .header(REFERER, self.base.as_str())
+                .form(&[("keyword", query)])
+                .send()
+                .context("Site search request failed")?;
+            let legacy_code = response.status();
+            let legacy_text = response.text()?;
+            if is_cloudflare_challenge(legacy_code, &legacy_text) {
+                bail!(
+                    "AniWorld requested a Cloudflare challenge; automated CAPTCHA bypass is not supported"
+                );
+            }
+            anyhow::ensure!(
+                legacy_code.is_success(),
+                "Search failed: HTTP {legacy_code} from {endpoint}"
+            );
+            return Ok(legacy_text);
+        }
+
+        bail!("Search failed: HTTP {code} from {suggest}")
     }
 
     fn playlist(&self, stream_url: &Url, referer: Option<&str>) -> Result<String> {

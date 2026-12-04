@@ -310,16 +310,43 @@ impl App {
         if let Some(list) = self.page_cache.get(&key) {
             return Ok(list.clone());
         }
-        let base = Url::parse(&series.url)?;
-        let path = if season == 0 {
-            format!("{}/filme", series.url.trim_end_matches('/'))
+        let base_series = series.url.trim_end_matches('/');
+        let candidate_paths = if season == 0 {
+            if base_series.contains("/anime/stream/") {
+                vec![
+                    format!("{base_series}/filme"),
+                    format!("{base_series}/staffel-0"),
+                ]
+            } else {
+                vec![
+                    format!("{base_series}/staffel-0"),
+                    format!("{base_series}/filme"),
+                ]
+            }
         } else {
-            format!("{}/staffel-{season}", series.url.trim_end_matches('/'))
+            vec![format!("{base_series}/staffel-{season}")]
         };
-        let url = Url::parse(&path)?;
-        let (html, _) = self.net.page(&url, None)?;
-        let episodes = catalog::episodes(&html, &base, season);
-        anyhow::ensure!(!episodes.is_empty(), "Season has no listed episodes");
+
+        let mut last_err = None;
+        let mut episodes = Vec::new();
+        for path in candidate_paths {
+            let url = Url::parse(&path)?;
+            match self.net.page(&url, None) {
+                Ok((html, final_url)) => {
+                    episodes = catalog::episodes(&html, &final_url, season);
+                    if !episodes.is_empty() {
+                        break;
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if episodes.is_empty() {
+            if let Some(e) = last_err {
+                return Err(e);
+            }
+            anyhow::bail!("Season has no listed episodes");
+        }
         self.page_cache.insert(key, episodes.clone());
         Ok(episodes)
     }
@@ -401,7 +428,7 @@ impl App {
     fn resolve_or_search(&self, query: &str) -> Result<Series> {
         let query_trimmed = query.trim();
 
-        // Direct URL detection (e.g. https://aniworld.to/anime/stream/frieren-beyond-journeys-end)
+        // Direct URL detection (e.g. https://aniworld.to/anime/frieren-beyond-journeys-end)
         let direct_url =
             if query_trimmed.starts_with("http://") || query_trimmed.starts_with("https://") {
                 Url::parse(query_trimmed).ok()
@@ -410,6 +437,8 @@ impl App {
                     .root()
                     .join(&format!("/anime/stream/{stripped}"))
                     .ok()
+            } else if let Some(stripped) = query_trimmed.strip_prefix("/anime/") {
+                self.net.root().join(&format!("/anime/{stripped}")).ok()
             } else {
                 None
             };
@@ -419,6 +448,7 @@ impl App {
                 let slug = final_url
                     .path()
                     .strip_prefix("/anime/stream/")
+                    .or_else(|| final_url.path().strip_prefix("/anime/"))
                     .and_then(|s| s.split('/').next())
                     .unwrap_or("")
                     .to_string();
@@ -433,24 +463,24 @@ impl App {
             }
         }
 
-        // Search API with direct slug fallback
-        let results = self
-            .net
-            .get_search(query_trimmed)
-            .ok()
-            .and_then(|body| catalog::search_results(&body, self.net.root()).ok())
-            .unwrap_or_default();
+        // Search API with short-query catalog scan fallback
+        let results = search_series(&self.net, query_trimmed)?;
 
         if results.is_empty() {
-            let slug = query_trimmed.trim_matches('/');
-            if let Ok(direct) = self.net.root().join(&format!("/anime/stream/{slug}")) {
-                if let Ok((html, final_url)) = self.net.page(&direct, None) {
-                    if let Some(title) = catalog::series_title(&html) {
-                        return Ok(Series {
-                            title,
-                            slug: slug.to_string(),
-                            url: final_url.to_string(),
-                        });
+            let slug = query_trimmed
+                .trim_matches('/')
+                .to_lowercase()
+                .replace(' ', "-");
+            for prefix in ["/anime/", "/anime/stream/"] {
+                if let Ok(direct) = self.net.root().join(&format!("{prefix}{slug}")) {
+                    if let Ok((html, final_url)) = self.net.page(&direct, None) {
+                        if let Some(title) = catalog::series_title(&html) {
+                            return Ok(Series {
+                                title,
+                                slug,
+                                url: final_url.to_string(),
+                            });
+                        }
                     }
                 }
             }
@@ -535,7 +565,21 @@ impl App {
         let url = self.net.root().join(&path)?;
         println!("Loading catalog for '{letter}'...");
         let (html, _) = self.net.page(&url, None)?;
-        let animes = catalog::parse_catalog_page(&html, self.net.root());
+        let mut animes = catalog::parse_catalog_page(&html, self.net.root());
+        let mut seen_slugs: std::collections::HashSet<String> =
+            animes.iter().map(|s| s.slug.clone()).collect();
+        for next_url in catalog::catalog_next_pages(&html, self.net.root())
+            .into_iter()
+            .take(12)
+        {
+            if let Ok((page_html, _)) = self.net.page(&next_url, None) {
+                for s in catalog::parse_catalog_page(&page_html, self.net.root()) {
+                    if seen_slugs.insert(s.slug.clone()) {
+                        animes.push(s);
+                    }
+                }
+            }
+        }
         anyhow::ensure!(!animes.is_empty(), "No anime found for letter '{letter}'");
 
         if self.opts.no_menu || self.opts.json {
@@ -595,7 +639,7 @@ impl App {
     }
 
     fn browse_genres(&self, direct_filter: Option<&str>) -> Result<Series> {
-        let url = self.net.root().join("/animes")?;
+        let url = self.net.root().join("/animes?by=genre")?;
         println!("Loading anime genres...");
         let (html, _) = self.net.page(&url, None)?;
         let genres = catalog::parse_genres(&html, self.net.root());
@@ -799,7 +843,7 @@ impl App {
                     .map(|p| p.title.clone())
                     .unwrap_or_else(|| slug.clone());
                 let url = format!(
-                    "{}/anime/stream/{slug}",
+                    "{}/anime/{slug}",
                     self.net.root().as_str().trim_end_matches('/')
                 );
                 Ok(Series {
@@ -1076,7 +1120,8 @@ impl App {
                 &host_priority,
                 !self.opts.no_verify,
                 self.opts.json,
-            )?;
+            )
+            .with_context(|| format!("Episode page (open in browser): {}", current.url))?;
             remembered_language = Some(chosen.language.clone());
             if self.opts.json {
                 let output = serde_json::json!({"series":series, "episode":current,
@@ -1803,6 +1848,28 @@ impl App {
     }
 }
 
+fn search_series(net: &net::Network, query: &str) -> Result<Vec<Series>> {
+    let trimmed = query.trim();
+    let body = net.get_search(trimmed)?;
+    let mut results = catalog::search_results(&body, net.root()).unwrap_or_default();
+    if results.is_empty() && trimmed.chars().count() < 3 {
+        if let Ok(all_url) = net.root().join("/animes") {
+            if let Ok((html, _)) = net.page(&all_url, None) {
+                let needle = trimmed.to_lowercase();
+                results = catalog::parse_catalog_page(&html, net.root())
+                    .into_iter()
+                    .filter(|s| {
+                        s.title.to_lowercase().contains(&needle)
+                            || s.slug.to_lowercase().contains(&needle)
+                    })
+                    .take(40)
+                    .collect();
+            }
+        }
+    }
+    Ok(results)
+}
+
 fn main() {
     let options = Options::parse();
     if let Err(e) = run(options) {
@@ -1854,7 +1921,7 @@ fn run(opts: Options) -> Result<()> {
             .as_deref()
             .context("--search-json needs a search query")?;
         let net = net::Network::new(&opts.base_url, &opts.user_agent)?;
-        let data = catalog::search_results(&net.get_search(q)?, net.root())?;
+        let data = search_series(&net, q)?;
         println!("{}", serde_json::to_string_pretty(&data)?);
         return Ok(());
     }
