@@ -110,8 +110,31 @@ fn is_redirect_gate(markup: &str) -> bool {
 }
 
 fn extract(host: &Host, network: &Network, ua: &str) -> Result<Option<Stream>> {
-    let url = Url::parse(&host.url)?;
-    let (mut body, mut location) = network.page(&url, Some(network.root().as_str()))?;
+    let parsed = Url::parse(&host.url)?;
+    let (mut body, mut location) = if parsed.path() == "/n" {
+        let mut p_val = None;
+        let mut csrf_val = None;
+        let mut ref_val = None;
+        for (k, v) in parsed.query_pairs() {
+            match k.as_ref() {
+                "p" => p_val = Some(v.into_owned()),
+                "csrf" => csrf_val = Some(v.into_owned()),
+                "ref" => ref_val = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+        if let (Some(payload), Some(csrf)) = (p_val, csrf_val) {
+            let mut endpoint = parsed.clone();
+            endpoint.set_query(None);
+            let referer = ref_val.unwrap_or_else(|| endpoint.as_str().to_string());
+            let redirect_url = network.mint_film_redirect(&endpoint, &payload, &csrf, &referer)?;
+            network.page(&redirect_url, Some(&referer))?
+        } else {
+            network.page(&parsed, Some(network.root().as_str()))?
+        }
+    } else {
+        network.page(&parsed, Some(network.root().as_str()))?
+    };
     if is_redirect_gate(&body) {
         anyhow::bail!(
             "stream redirect requires Cloudflare Turnstile verification in browser (CAPTCHA bypass is not supported)"
@@ -168,6 +191,9 @@ pub fn choose_hosts(
         .filter(|h| selected.is_some() || langs.contains(&h.language))
         .cloned()
         .collect();
+    if ordered.is_empty() && selected.is_none() {
+        ordered = hosts.iter().filter(|h| known_host(h)).cloned().collect();
+    }
     ordered.sort_by_key(|host| {
         let l = langs
             .iter()

@@ -68,6 +68,24 @@ static SEL_GENRE_ANIME_LINKS: LazyLock<Selector> = LazyLock::new(|| {
 });
 static SEL_PAGER_LINKS: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("a.pager-btn[href]").expect("valid selector"));
+static SEL_FILM_LINKS: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("a[href*='/movies/']").expect("valid selector"));
+static SEL_FILM_GENRE_LINKS: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("a[href*='/genres/']").expect("valid selector"));
+static SEL_FILM_NEXT_PAGE: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("a.page-link[rel='next'][href]").expect("valid selector"));
+static SEL_FILM_CSRF: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("meta[name='csrf-token']").expect("valid selector"));
+static SEL_FILM_PROVIDER_ROW: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse(".provider-row").expect("valid selector"));
+static SEL_FILM_PROVIDER_LANG: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse(".provider-row__lang").expect("valid selector"));
+static SEL_FILM_PROVIDER_CHIP: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("[data-provider-chip]").expect("valid selector"));
+static SEL_FILM_CHIP_NAME: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse(".provider-chip__name").expect("valid selector"));
+static SEL_FILM_TITLE: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("h1.pt-0, main h1, h1").expect("valid selector"));
 
 fn unescape_entities(s: &str) -> String {
     if !s.contains('&') {
@@ -609,6 +627,216 @@ pub fn parse_genres(html: &str, base: &Url) -> Vec<Genre> {
     genres
 }
 
+fn extract_film_slug(path: &str) -> Option<&str> {
+    let relative = path.strip_prefix("/movies/")?.trim_end_matches('/');
+    if relative.is_empty() || relative.contains('/') {
+        return None;
+    }
+    Some(relative)
+}
+
+fn map_film_language(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let is_sub = lower.contains("untertitel") || lower.contains("sub");
+    if lower.contains("deutsch") || lower.contains("german") {
+        if is_sub {
+            "ger-sub".to_string()
+        } else {
+            "ger-dub".to_string()
+        }
+    } else if lower.contains("engl") {
+        if is_sub {
+            "eng-sub".to_string()
+        } else {
+            "eng-dub".to_string()
+        }
+    } else {
+        raw.trim().to_string()
+    }
+}
+
+pub fn film_search_results(body: &str, root: &Url) -> Result<Vec<Series>> {
+    let data: serde_json::Value =
+        serde_json::from_str(body).context("Film search endpoint returned non-JSON data")?;
+    let items = data
+        .get("movies")
+        .and_then(|v| v.as_array())
+        .context("Film search response missing 'movies' array")?;
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut result = Vec::with_capacity(items.len());
+    for item in items {
+        let (Some(title), Some(href)) = (
+            item.get("title").and_then(|v| v.as_str()),
+            item.get("url").and_then(|v| v.as_str()),
+        ) else {
+            continue;
+        };
+        let Some(url) = resolved_url(root, href) else {
+            continue;
+        };
+        let Some(slug) = extract_film_slug(url.path()) else {
+            continue;
+        };
+        if !seen.insert(slug.to_owned()) {
+            continue;
+        }
+        let title = plain_text(title);
+        if title.is_empty() {
+            continue;
+        }
+        result.push(Series {
+            title,
+            slug: slug.to_owned(),
+            url: url.to_string(),
+        });
+    }
+    Ok(result)
+}
+
+pub fn parse_film_list(html: &str, base: &Url) -> Vec<Series> {
+    let doc = Html::parse_document(html);
+    let mut films = Vec::new();
+    let mut seen = HashSet::new();
+    for link in doc.select(&SEL_FILM_LINKS) {
+        let Some(href) = link.value().attr("href") else {
+            continue;
+        };
+        let Some(url) = resolved_url(base, href) else {
+            continue;
+        };
+        let Some(slug) = extract_film_slug(url.path()) else {
+            continue;
+        };
+        if !seen.insert(slug.to_string()) {
+            continue;
+        }
+        let title = link
+            .select(&SEL_CATALOG_IMG)
+            .next()
+            .and_then(|img| img.value().attr("alt"))
+            .map(|s| stream_clean_text([s]))
+            .filter(|t| !t.is_empty())
+            .or_else(|| {
+                let txt = stream_clean_text(link.text());
+                (!txt.is_empty()).then_some(txt)
+            })
+            .unwrap_or_else(|| slug.to_string());
+        films.push(Series {
+            title,
+            slug: slug.to_string(),
+            url: url.to_string(),
+        });
+    }
+    films
+}
+
+pub fn film_next_page(html: &str, base: &Url) -> Option<Url> {
+    let doc = Html::parse_document(html);
+    doc.select(&SEL_FILM_NEXT_PAGE)
+        .next()
+        .and_then(|a| a.value().attr("href"))
+        .and_then(|href| resolved_url(base, href))
+}
+
+pub fn parse_film_genres(html: &str, base: &Url) -> Vec<(String, String)> {
+    let doc = Html::parse_document(html);
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for a in doc.select(&SEL_FILM_GENRE_LINKS) {
+        let Some(href) = a.value().attr("href") else {
+            continue;
+        };
+        let Some(url) = resolved_url(base, href) else {
+            continue;
+        };
+        let Some(slug) = url.path().strip_prefix("/genres/") else {
+            continue;
+        };
+        let slug = slug.trim_end_matches('/');
+        if slug.is_empty() || slug.contains('/') || !seen.insert(slug.to_string()) {
+            continue;
+        }
+        let name = stream_clean_text(a.text());
+        if name.is_empty() {
+            continue;
+        }
+        out.push((name, url.to_string()));
+    }
+    out
+}
+
+pub fn film_title(html: &str) -> Option<String> {
+    let doc = Html::parse_document(html);
+    doc.select(&SEL_FILM_TITLE)
+        .next()
+        .map(|h| stream_clean_text(h.text()))
+        .filter(|s| !s.is_empty())
+}
+
+pub fn film_hosts(html: &str, page_url: &Url) -> Vec<Host> {
+    let doc = Html::parse_document(html);
+    let csrf = doc
+        .select(&SEL_FILM_CSRF)
+        .next()
+        .and_then(|m| m.value().attr("content"))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let Ok(mint_base) = page_url.join("/n") else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    for row in doc.select(&SEL_FILM_PROVIDER_ROW) {
+        let raw_lang = row
+            .select(&SEL_FILM_PROVIDER_LANG)
+            .next()
+            .map(|n| stream_clean_text(n.text()))
+            .unwrap_or_default();
+        let language = if raw_lang.is_empty() {
+            "unknown".to_string()
+        } else {
+            map_film_language(&raw_lang)
+        };
+        for chip in row.select(&SEL_FILM_PROVIDER_CHIP) {
+            let Some(payload) = chip.value().attr("data-p") else {
+                continue;
+            };
+            if payload.is_empty() {
+                continue;
+            }
+            let name = chip
+                .select(&SEL_FILM_CHIP_NAME)
+                .next()
+                .map(|n| stream_clean_text(n.text()))
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    chip.value()
+                        .attr("aria-label")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            let mut url = mint_base.clone();
+            url.query_pairs_mut()
+                .append_pair("p", payload)
+                .append_pair("csrf", &csrf)
+                .append_pair("ref", page_url.as_str());
+            if seen.insert((name.clone(), language.clone(), payload.to_string())) {
+                found.push(Host {
+                    name,
+                    language: language.clone(),
+                    url: url.to_string(),
+                });
+            }
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -732,5 +960,30 @@ mod tests {
         assert_eq!(g.len(), 1);
         assert_eq!(g[0].name, "Action");
         assert_eq!(g[0].animes[0].slug, "naruto");
+    }
+
+    #[test]
+    fn parse_filmo_layout() {
+        let search_json =
+            r#"{"movies":[{"title":"Matrix","url":"http://example.test/movies/matrix-1"}]}"#;
+        let films = film_search_results(search_json, &base()).unwrap();
+        assert_eq!(films.len(), 1);
+        assert_eq!(films[0].slug, "matrix-1");
+        assert_eq!(films[0].title, "Matrix");
+
+        let movie_html = r#"
+        <html><head><meta name="csrf-token" content="tok123"></head>
+        <body><h1 class="pt-0">Masterplan</h1>
+        <div class="provider-row">
+            <span class="provider-row__lang">Deutsch</span>
+            <div data-provider-chip data-p="abc==" aria-label="VOE"><span class="provider-chip__name">VOE</span></div>
+        </div></body></html>"#;
+        let page = Url::parse("http://example.test/movies/masterplan").unwrap();
+        assert_eq!(film_title(movie_html).as_deref(), Some("Masterplan"));
+        let hosts = film_hosts(movie_html, &page);
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].name, "VOE");
+        assert_eq!(hosts[0].language, "ger-dub");
+        assert!(hosts[0].url.contains("/n?p=abc%3D%3D&csrf=tok123"));
     }
 }

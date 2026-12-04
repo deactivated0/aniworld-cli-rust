@@ -37,6 +37,7 @@ impl Network {
         );
         let client = Client::builder()
             .user_agent(ua)
+            .cookie_store(true)
             .default_headers({
                 let mut h = reqwest::header::HeaderMap::new();
                 h.insert(ACCEPT_LANGUAGE, "de-DE,de;q=0.9,en;q=0.6".parse()?);
@@ -132,6 +133,65 @@ impl Network {
         }
 
         bail!("Search failed: HTTP {code} from {suggest}")
+    }
+
+    pub fn get_film_search(&self, film_base: &Url, query: &str) -> Result<String> {
+        let mut suggest = film_base.join("/search/suggest")?;
+        suggest.query_pairs_mut().append_pair("q", query);
+        let response = self
+            .client
+            .get(suggest.as_str())
+            .header(REFERER, film_base.as_str())
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .context("Film search request failed")?;
+        let code = response.status();
+        let text = response.text()?;
+        if is_cloudflare_challenge(code, &text) {
+            bail!("Film site requested a Cloudflare challenge; CAPTCHA bypass is not supported");
+        }
+        anyhow::ensure!(
+            code.is_success(),
+            "Film search failed: HTTP {code} from {suggest}"
+        );
+        Ok(text)
+    }
+
+    pub fn mint_film_redirect(
+        &self,
+        mint_endpoint: &Url,
+        payload: &str,
+        csrf: &str,
+        referer: &str,
+    ) -> Result<Url> {
+        let response = self
+            .client
+            .post(mint_endpoint.as_str())
+            .header(REFERER, referer)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header("X-CSRF-TOKEN", csrf)
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&serde_json::json!({ "p": payload }))
+            .send()
+            .context("Film stream token request failed")?;
+        let code = response.status();
+        let text = response.text()?;
+        if is_cloudflare_challenge(code, &text) {
+            bail!("Film stream redirect requested a Cloudflare challenge");
+        }
+        anyhow::ensure!(
+            code.is_success(),
+            "Film mint failed: HTTP {code} from {mint_endpoint}"
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&text).context("Film mint endpoint returned invalid JSON")?;
+        let token = json
+            .get("x")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .context("Film mint response missing stream token")?;
+        let base = mint_endpoint.as_str().trim_end_matches('/');
+        Url::parse(&format!("{base}/{token}")).context("Invalid minted film redirect URL")
     }
 
     fn playlist(&self, stream_url: &Url, referer: Option<&str>) -> Result<String> {

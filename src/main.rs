@@ -48,6 +48,8 @@ pub const AFTER_PLAYBACK_ROWS: &[MenuRow] = &[
     MenuRow::Action("Search anime"),
     MenuRow::Action("Anime catalog"),
     MenuRow::Action("Search genre"),
+    MenuRow::Action("Browse films (Filmo)"),
+    MenuRow::Action("Search film"),
     MenuRow::Action("Continue another anime"),
     MenuRow::Blank,
     MenuRow::Header("── STREAM & LANGUAGE ─────────────"),
@@ -254,6 +256,7 @@ fn open_browser(url: &str) {
 struct App {
     opts: Options,
     net: net::Network,
+    film_base: Url,
     state: State,
     page_cache: HashMap<(String, u32), Vec<Episode>>,
     playback_speed: Option<String>,
@@ -271,9 +274,11 @@ struct App {
 impl App {
     fn new(opts: Options) -> Result<Self> {
         let net = net::Network::new(&opts.base_url, &opts.user_agent)?;
+        let film_base = Url::parse(&opts.film_url).context("Invalid Filmo base URL")?;
         Ok(Self {
             opts,
             net,
+            film_base,
             state: state::load(),
             page_cache: HashMap::new(),
             playback_speed: None,
@@ -351,11 +356,21 @@ impl App {
         Ok(episodes)
     }
 
+    fn is_film_url(&self, url: &str) -> bool {
+        Url::parse(url)
+            .ok()
+            .is_some_and(|u| u.path().starts_with("/movies/"))
+    }
+
     fn episode_hosts(&self, ep: &Episode) -> Result<Vec<Host>> {
         let url = Url::parse(&ep.url)?;
-        let (html, _) = self.net.page(&url, None)?;
-        let hosts = catalog::hosts(&html, &url);
-        anyhow::ensure!(!hosts.is_empty(), "No stream hosts found on episode page");
+        let (html, final_url) = self.net.page(&url, None)?;
+        let hosts = if self.is_film_url(&ep.url) {
+            catalog::film_hosts(&html, &final_url)
+        } else {
+            catalog::hosts(&html, &final_url)
+        };
+        anyhow::ensure!(!hosts.is_empty(), "No stream hosts found on page");
         Ok(hosts)
     }
 
@@ -757,6 +772,14 @@ impl App {
             return self.browse_genres(if genre.is_empty() { None } else { Some(genre) });
         }
 
+        if self.opts.film {
+            return if let Some(q) = &self.opts.query {
+                self.search_film_query(q)
+            } else {
+                self.browse_films()
+            };
+        }
+
         if let Some(q) = &self.opts.query {
             return self.resolve_or_search(q);
         }
@@ -783,6 +806,12 @@ impl App {
                 "Nach Genre durchsuchen"
             } else {
                 "Browse by Genre"
+            }
+            .to_string(),
+            if self.german() {
+                "Filme (Filmo)"
+            } else {
+                "Films (Filmo)"
             }
             .to_string(),
             if self.german() {
@@ -816,7 +845,8 @@ impl App {
             0 => self.search_anime_interactive(),
             1 => self.browse_catalog(),
             2 => self.browse_genres(None),
-            3 => {
+            3 => self.browse_films(),
+            4 => {
                 let entries = self.state.recent();
                 anyhow::ensure!(!entries.is_empty(), "Watchlist is empty");
                 let names = entries
@@ -831,21 +861,21 @@ impl App {
                     url: saved.url.clone(),
                 })
             }
-            4 => {
+            5 => {
                 anyhow::ensure!(!self.state.favorites.is_empty(), "No favorites saved yet");
                 let favs = self.state.favorites.clone();
                 let idx = self.pick_menu("Favorites", &favs, 0)?;
                 let slug = &favs[idx];
-                let title = self
-                    .state
-                    .series
-                    .get(slug)
+                let saved = self.state.series.get(slug);
+                let title = saved
                     .map(|p| p.title.clone())
                     .unwrap_or_else(|| slug.clone());
-                let url = format!(
-                    "{}/anime/{slug}",
-                    self.net.root().as_str().trim_end_matches('/')
-                );
+                let url = saved.map(|p| p.url.clone()).unwrap_or_else(|| {
+                    format!(
+                        "{}/anime/{slug}",
+                        self.net.root().as_str().trim_end_matches('/')
+                    )
+                });
                 Ok(Series {
                     title,
                     slug: slug.clone(),
@@ -915,7 +945,233 @@ impl App {
             .context("Selection cancelled")
     }
 
+    fn browse_films(&self) -> Result<Series> {
+        if self.opts.no_menu || self.opts.json {
+            let url = self.film_base.join("/movies/")?;
+            return self.pick_film_paginated(url, "Films (Filmo)");
+        }
+
+        let options = vec![
+            if self.german() {
+                "Film suchen"
+            } else {
+                "Search films"
+            }
+            .to_string(),
+            if self.german() {
+                "Alle Filme / Neueste (Filmo)"
+            } else {
+                "All Films / Latest (Filmo)"
+            }
+            .to_string(),
+            if self.german() {
+                "Beliebte Filme"
+            } else {
+                "Popular Films"
+            }
+            .to_string(),
+            if self.german() {
+                "Nach Film-Genre durchsuchen"
+            } else {
+                "Browse Film Genres"
+            }
+            .to_string(),
+        ];
+
+        let prompt = if self.german() {
+            "Filme (Filmo)"
+        } else {
+            "Films (Filmo)"
+        };
+        let choice = self.pick_menu(prompt, &options, 0)?;
+        match choice {
+            0 => self.search_film_interactive(),
+            1 => {
+                let url = self.film_base.join("/movies/")?;
+                self.pick_film_paginated(url, "All Films (Filmo)")
+            }
+            2 => {
+                let url = self.film_base.join("/popular")?;
+                self.pick_film_paginated(url, "Popular Films (Filmo)")
+            }
+            _ => self.browse_film_genres(),
+        }
+    }
+
+    fn search_film_interactive(&self) -> Result<Series> {
+        print!(
+            "{}: ",
+            if self.german() {
+                "Film suchen"
+            } else {
+                "Search film"
+            }
+        );
+        io::stdout().flush()?;
+        let mut q = String::new();
+        io::stdin().read_line(&mut q)?;
+        let q = q.trim();
+        anyhow::ensure!(!q.is_empty(), "Search query cannot be empty");
+        self.search_film_query(q)
+    }
+
+    fn search_film_query(&self, query: &str) -> Result<Series> {
+        let trimmed = query.trim();
+        let direct_url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            Url::parse(trimmed).ok()
+        } else if let Some(stripped) = trimmed.strip_prefix("/movies/") {
+            self.film_base.join(&format!("/movies/{stripped}")).ok()
+        } else {
+            None
+        };
+        if let Some(url) = direct_url {
+            if let Ok((html, final_url)) = self.net.page(&url, None) {
+                let slug = final_url
+                    .path()
+                    .strip_prefix("/movies/")
+                    .and_then(|s| s.split('/').next())
+                    .unwrap_or("")
+                    .to_string();
+                if !slug.is_empty() {
+                    let title = catalog::film_title(&html).unwrap_or_else(|| slug.clone());
+                    return Ok(Series {
+                        title,
+                        slug,
+                        url: final_url.to_string(),
+                    });
+                }
+            }
+        }
+
+        let mut results = self
+            .net
+            .get_film_search(&self.film_base, trimmed)
+            .ok()
+            .and_then(|body| catalog::film_search_results(&body, &self.film_base).ok())
+            .unwrap_or_default();
+
+        if results.is_empty() {
+            if let Ok(mut search_page) = self.film_base.join("/search") {
+                search_page.query_pairs_mut().append_pair("q", trimmed);
+                if let Ok((html, _)) = self.net.page(&search_page, None) {
+                    results = catalog::parse_film_list(&html, &self.film_base);
+                }
+            }
+        }
+
+        if results.is_empty() {
+            let slug = trimmed.trim_matches('/').to_lowercase().replace(' ', "-");
+            if let Ok(direct) = self.film_base.join(&format!("/movies/{slug}")) {
+                if let Ok((html, final_url)) = self.net.page(&direct, None) {
+                    if let Some(title) = catalog::film_title(&html) {
+                        return Ok(Series {
+                            title,
+                            slug,
+                            url: final_url.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        anyhow::ensure!(!results.is_empty(), "No film matched '{query}'");
+        let labels = results.iter().map(|s| s.title.clone()).collect::<Vec<_>>();
+        let index = self.pick_menu(
+            if self.german() {
+                "Film auswählen"
+            } else {
+                "Choose film"
+            },
+            &labels,
+            0,
+        )?;
+        Ok(results[index].clone())
+    }
+
+    fn browse_film_genres(&self) -> Result<Series> {
+        let url = self.film_base.join("/genres")?;
+        println!("Loading film genres...");
+        let (html, _) = self.net.page(&url, None)?;
+        let genres = catalog::parse_film_genres(&html, &self.film_base);
+        anyhow::ensure!(!genres.is_empty(), "No film genres found on Filmo");
+        let labels = genres.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
+        let idx = self.pick_menu(
+            if self.german() {
+                "Film-Genre wählen"
+            } else {
+                "Select Film Genre"
+            },
+            &labels,
+            0,
+        )?;
+        let (name, genre_url) = &genres[idx];
+        let parsed = Url::parse(genre_url)?;
+        self.pick_film_paginated(parsed, name)
+    }
+
+    fn pick_film_paginated(&self, start_url: Url, title: &str) -> Result<Series> {
+        let mut current_url = start_url;
+        let mut page_num = 1usize;
+        loop {
+            println!("Loading {title} (page {page_num})...");
+            let (html, final_url) = self.net.page(&current_url, None)?;
+            let films = catalog::parse_film_list(&html, &self.film_base);
+            anyhow::ensure!(!films.is_empty(), "No films listed on {final_url}");
+            if self.opts.no_menu || self.opts.json {
+                return Ok(films[0].clone());
+            }
+            let next_page = catalog::film_next_page(&html, &self.film_base);
+            let mut choices = Vec::with_capacity(films.len() + 2);
+            choices.push("[Filter on this page]".to_string());
+            if next_page.is_some() {
+                choices.push(format!("[Next page -> page {}]", page_num + 1));
+            }
+            let offset = choices.len();
+            for f in &films {
+                choices.push(f.title.clone());
+            }
+            let sel = self.pick_menu(
+                &format!("{title} (Page {page_num}) - {} films", films.len()),
+                &choices,
+                offset,
+            )?;
+            if sel == 0 {
+                print!("Filter films: ");
+                io::stdout().flush()?;
+                let mut input = String::new();
+                io::stdin().read_line(&mut input)?;
+                let needle = input.trim().to_lowercase();
+                let filtered: Vec<&Series> = films
+                    .iter()
+                    .filter(|s| s.title.to_lowercase().contains(&needle))
+                    .collect();
+                anyhow::ensure!(
+                    !filtered.is_empty(),
+                    "No film matched '{needle}' on page {page_num}"
+                );
+                let filtered_titles = filtered.iter().map(|s| s.title.clone()).collect::<Vec<_>>();
+                let f_sel =
+                    self.pick_menu(&format!("Matches for '{needle}'"), &filtered_titles, 0)?;
+                return Ok(filtered[f_sel].clone());
+            }
+            if let Some(next) = next_page.filter(|_| sel == 1) {
+                current_url = next;
+                page_num += 1;
+                continue;
+            }
+            return Ok(films[sel - offset].clone());
+        }
+    }
+
     fn choose_episode(&mut self, series: &Series) -> Result<Episode> {
+        if self.is_film_url(&series.url) {
+            return Ok(Episode {
+                season: 0,
+                number: 1,
+                title: series.title.clone(),
+                url: series.url.clone(),
+            });
+        }
         if let Some(ep) = &self.opts.episode {
             let (season, number) = options::parse_episode(ep)?;
             let all = self.episodes(series, season)?;
@@ -1004,6 +1260,14 @@ impl App {
     }
 
     fn select_episode(&mut self, series: &Series, current_ep: Option<&Episode>) -> Result<Episode> {
+        if self.is_film_url(&series.url) {
+            return Ok(Episode {
+                season: 0,
+                number: 1,
+                title: series.title.clone(),
+                url: series.url.clone(),
+            });
+        }
         let current_season = current_ep.map(|e| e.season);
         let season = self.select_season(series, current_season)?;
         self.select_episode_in_season(series, season, current_ep)
@@ -1322,6 +1586,34 @@ impl App {
                             Err(e) => eprintln!("Genre browse error: {e}"),
                         }
                     }
+                    Some("Browse films (Filmo)") => match self.browse_films() {
+                        Ok(s) => match self.choose_episode(&s) {
+                            Ok(ep) => {
+                                series = s;
+                                remembered_language = None;
+                                forced_hoster = None;
+                                forced_language = None;
+                                current = ep;
+                                break_to_play = true;
+                            }
+                            Err(e) => eprintln!("Could not load film: {e}"),
+                        },
+                        Err(e) => eprintln!("Films error: {e}"),
+                    },
+                    Some("Search film") => match self.search_film_interactive() {
+                        Ok(s) => match self.choose_episode(&s) {
+                            Ok(ep) => {
+                                series = s;
+                                remembered_language = None;
+                                forced_hoster = None;
+                                forced_language = None;
+                                current = ep;
+                                break_to_play = true;
+                            }
+                            Err(e) => eprintln!("Could not load film: {e}"),
+                        },
+                        Err(e) => eprintln!("Film search error: {e}"),
+                    },
                     Some("Continue another anime") => {
                         let recent = self.state.recent();
                         if recent.is_empty() {
@@ -1900,6 +2192,12 @@ fn run(opts: Options) -> Result<()> {
             Ok((_, final_url)) => println!("Endpoint: reachable ({final_url})"),
             Err(e) => println!("Endpoint: unavailable ({e:#})"),
         }
+        if let Ok(film_url) = Url::parse(&opts.film_url) {
+            match net.page(&film_url, None) {
+                Ok((_, final_url)) => println!("Film endpoint: reachable ({final_url})"),
+                Err(e) => println!("Film endpoint: unavailable ({e:#})"),
+            }
+        }
         return Ok(());
     }
     if opts.history {
@@ -1921,8 +2219,15 @@ fn run(opts: Options) -> Result<()> {
             .as_deref()
             .context("--search-json needs a search query")?;
         let net = net::Network::new(&opts.base_url, &opts.user_agent)?;
-        let data = search_series(&net, q)?;
-        println!("{}", serde_json::to_string_pretty(&data)?);
+        if opts.film {
+            let film_base = Url::parse(&opts.film_url)?;
+            let body = net.get_film_search(&film_base, q)?;
+            let data = catalog::film_search_results(&body, &film_base)?;
+            println!("{}", serde_json::to_string_pretty(&data)?);
+        } else {
+            let data = search_series(&net, q)?;
+            println!("{}", serde_json::to_string_pretty(&data)?);
+        }
         return Ok(());
     }
     if opts.no_menu
@@ -1930,8 +2235,9 @@ fn run(opts: Options) -> Result<()> {
         && !opts.watchlist
         && !opts.catalog
         && opts.genre.is_none()
+        && !opts.film
     {
-        bail!("--no-menu requires a title, --watchlist, --catalog, or --genre");
+        bail!("--no-menu requires a title, --watchlist, --catalog, --genre, or --film");
     }
     App::new(opts)?.start()
 }

@@ -13,7 +13,7 @@
       in {
         packages.default = pkgs.rustPlatform.buildRustPackage {
           pname = "aniworld-cli-rust";
-          version = "0.2.5";
+          version = "0.2.6";
           src = ./.;
           cargoLock = {
             lockFile = ./Cargo.lock;

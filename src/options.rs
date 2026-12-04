@@ -28,6 +28,10 @@ pub struct Options {
     #[arg(short = 'g', long)]
     pub genre: Option<String>,
 
+    /// Open the Films section (Filmo)
+    #[arg(short = 'f', long)]
+    pub film: bool,
+
     /// Play remaining episodes in the selected season consecutively
     #[arg(long)]
     pub auto: bool,
@@ -83,6 +87,10 @@ pub struct Options {
     /// Site root (override for site migrations or testing)
     #[arg(long, env = "ANIWORLD_BASE_URL", default_value = "https://aniworld.to")]
     pub base_url: String,
+
+    /// Sister film site root (Filmo)
+    #[arg(long, env = "ANIWORLD_FILM_URL", default_value = "http://45.10.243.23")]
+    pub film_url: String,
 
     /// Browser-like User-Agent used for requests and mpv
     #[arg(
